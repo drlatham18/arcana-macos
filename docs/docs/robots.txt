@@ -1,7 +1,0 @@
-User-agent: *
-Allow: /
-Sitemap: https://drlatham18.github.io/arcana-macos/sitemap.xml
-
-# Paid Windows offering is not part of the free fan release.
-User-agent: *
-Disallow: /business/
