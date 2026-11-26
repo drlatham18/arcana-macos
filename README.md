@@ -2,9 +2,17 @@
 
 **[Arcana website](https://drlatham18.github.io/arcana-macos/)** · **[Download the Mac app](https://github.com/drlatham18/arcana-macos/releases/latest)** · [Direct download: Arcana 1.3](https://github.com/drlatham18/arcana-macos/releases/download/v1.3.0/Arcana-1.3-universal.dmg)
 
+A free **Magic: The Gathering Arena** (MTG Arena / MTGA) companion for Mac. Use it to **learn to play**, record matches in the background, review postgame timelines, search the rules, and keep private study notes. No account, subscription, or API key.
+
 This repository contains the Arcana 1.3 source, native Mac shell, offline engine, tests, and build scripts. Packaged installers are under Releases.
 
-A self-contained, offline Magic: The Gathering Arena companion. Includes a compact floating analysis window, a full battlefield dashboard, rules search, personal notes, and automatic post-game reviews.
+![Arcana overview](docs/screenshots/01-Arcana-Overview.png)
+![Arcana live dashboard with a clearly labeled demo game](docs/screenshots/02-Arcana-Live-Dashboard.png)
+![Arcana compact combat companion, demo board](docs/screenshots/03-Arcana-Compact-Combat.png)
+
+The screenshots use the built-in demo board, not a live account. They are from an earlier 1.0 UI pass; the current release is 1.3.
+
+A self-contained, offline Magic: The Gathering Arena companion. Includes a compact floating analysis window, a full battlefield dashboard, rules search, personal notes, and automatic postgame reviews.
 
 ## Install and play
 
