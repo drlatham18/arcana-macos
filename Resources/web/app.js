@@ -16,13 +16,25 @@ function native(action, fields={}) {
 window.receive = message => {
  if(message.event==='following') {const b=$('compact-follow');b.classList.toggle('unpinned',!message.enabled);b.title=message.enabled?'Follow Arena: on':'Follow Arena: off';b.setAttribute('aria-label',message.enabled?'Stop following Arena':'Follow Arena across windows and desktops');$('compact-pin').classList.toggle('unpinned',!message.floating);return;}
  if(message.event==='compact') {compactMode=message.enabled;document.body.classList.toggle('compact-mode',compactMode);$('compact-view').hidden=!compactMode;if(snapshot)renderCompact();return;}
- if(message.event==='engineError') { $('error-banner').textContent=message.error; $('error-banner').hidden=false;if(snapshot){snapshot.error=message.error;renderCompact();}toast(message.error);return; }
+ if(message.event==='engineStatus') { showEngineStatus(message); return; }
+ if(message.event==='engineError') { showEngineStatus({state:message.state||'exhausted',error:message.error,recovered:false}); return; }
  const pending=waiting.get(message.id);if(!pending)return;
  clearTimeout(pending.timer);waiting.delete(message.id);
  if(message.ok)pending.resolve(message.result);else pending.reject(new Error(message.error||'Something went wrong.'));
 };
 let toastTimer;
 function toast(text) {$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6500);}
+function showEngineStatus(message){
+ const reconnecting=message.state==='reconnecting';
+ const running=message.state==='running';
+ if(running){$('error-banner').hidden=true;$('restart-engine').hidden=true;$('compact-restart').hidden=true;if(snapshot){snapshot.error='';}if(message.recovered)toast('Companion engine reconnected.');refresh();return;}
+ const text=message.error||(reconnecting?'The companion engine stopped. Reconnecting…':'The companion engine stopped. Use Restart Engine to try again.');
+ $('error-banner').textContent=text;$('error-banner').hidden=false;
+ $('restart-engine').hidden=running;$('compact-restart').hidden=running;
+ if(snapshot){snapshot.error=text;if(compactMode)renderCompact();}
+ toast(text);
+}
+async function restartEngine(){try{await native('restart_engine');toast('Restarting the companion engine…');}catch(error){toast(error.message);}}
 function go(name) {page=name;document.querySelectorAll('.page').forEach(el=>el.hidden=el.id!=='page-'+name);document.querySelectorAll('[data-page]').forEach(el=>el.classList.toggle('active',el.dataset.page===name));if(snapshot)renderPage();if(name==='coach')$('question').focus();if(name==='library')$('search').focus();}
 function setSnapshot(value) {if(!value?.state)return;snapshot=value;const s=value.state;const stale=value.log_modified && Date.now()/1000-value.log_modified>120;let status=value.demo?'Demo game':value.paused?'Watching paused':value.error?'Connection needs attention':!s.available?'Waiting for Arena':!s.detailed?'Waiting for game records':stale?'Feed has not updated recently':s.in_match?'Reading Arena':'Ready for your next game';$('status-text').textContent=status;$('status-dot').classList.toggle('amber',!value.demo&&(!s.detailed||stale||value.paused||!!value.error));$('context-pill').textContent=value.demo?'DEMO • SAMPLE DATA':s.in_match?'ARENA GAME FEED':'OFFLINE COMPANION';$('demo-toggle').textContent=value.demo?'Exit demo':'Explore demo';$('notes-count').textContent=`${value.notes_count} personal note${value.notes_count===1?'':'s'} · Stored on this Mac`;$('library-meta').textContent=`${value.library_count.toLocaleString()} searchable passages · Rules snapshot: ${value.knowledge_date}`;$('error-banner').hidden=!value.error;$('error-banner').textContent=value.error||'';renderPage();}
 function renderPage(){if(compactMode){renderCompact();return;}if(page==='live')renderLive();if(page==='history')renderHistory();if(page==='settings')renderSettings();}
@@ -96,4 +108,6 @@ $('collapse').addEventListener('click',()=>doAction('compact'));
 $('expand').addEventListener('click',()=>doAction('compact'));
 $('compact-pin').addEventListener('click',async()=>{const r=await doAction('float');if(r)$('compact-pin').classList.toggle('unpinned',!r.floating);});
 $('compact-more').addEventListener('click',async()=>{await doAction('compact');ask('What do I click next?');});
+$('restart-engine').addEventListener('click',restartEngine);
+$('compact-restart').addEventListener('click',restartEngine);
 window.webkit?.messageHandlers?.bridge.postMessage({action:'ready'});refresh();setInterval(refresh,2000);
