@@ -8,8 +8,8 @@ final class CompanionPanel: NSPanel {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate {
-    var window: NSWindow!
-    var mainWindow: NSWindow!
+    var window: NSWindow?
+    var mainWindow: NSWindow?
     var companion: CompanionPanel?
     var followTimer: Timer?
     var workspaceObservers = [NSObjectProtocol]()
@@ -20,27 +20,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     var lastGameRect: NSRect?
     var lastBaseFrame: NSRect?
     var lastFollowing = false
-    var web: WKWebView!
+    var web: WKWebView?
     var engine: Process?
     var input: Pipe?
     var output: Pipe?
+    var stderrPipe: Pipe?
     var buffer = Data()
+    var stderrBuffer = EngineStderrBuffer()
     let io = DispatchQueue(label: "app.arcana.engine")
-    var statusItem: NSStatusItem!
+    let stderrQueue = DispatchQueue(label: "app.arcana.engine.stderr")
+    var statusItem: NSStatusItem?
     var ready = false
     var compactMode = false
     var queued = [String]()
     var shuttingDown = false
-    let resources = Bundle.main.resourceURL!
+    var resources: URL?
+    var restartPolicy = EngineRestartPolicy()
+    var engineGeneration = 0
+    var pendingEngineRestart: DispatchWorkItem?
+    var engineRecovered = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        guard let resources = Bundle.main.resourceURL else {
+            failLaunch("Arcana could not find its application resources. Reinstall the complete app.")
+            return
+        }
+        self.resources = resources
         let config = WKWebViewConfiguration()
         config.userContentController.add(self, name: "bridge")
-        web = WKWebView(frame: .zero, configuration: config)
+        let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
         web.setValue(false, forKey: "drawsBackground")
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 810), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        self.web = web
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 810), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        self.window = window
         mainWindow = window
         window.title = "Arcana"
         window.titlebarAppearsTransparent = true
@@ -52,10 +66,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         window.setFrameAutosaveName("ArcanaMainWindow")
         window.center()
         buildMenu()
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName:"sparkles",accessibilityDescription:"Arcana")
         statusItem.button?.target = self
         statusItem.button?.action = #selector(showWindow)
+        self.statusItem = statusItem
         startEngine()
         web.loadFileURL(resources.appendingPathComponent("web/index.html"), allowingReadAccessTo: resources.appendingPathComponent("web"))
         window.makeKeyAndOrderFront(nil)
@@ -65,21 +80,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             setCompact(true)
         }
     }
+    func failLaunch(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "Arcana could not start"
+        alert.informativeText = message
+        alert.runModal()
+        NSApp.terminate(nil)
+    }
     func buildMenu() {
         let menu = NSMenu()
         let app = NSMenuItem(); menu.addItem(app)
         let appMenu = NSMenu(); app.submenu = appMenu
         appMenu.addItem(withTitle:"About Arcana",action:#selector(about),keyEquivalent:"").target = self
         appMenu.addItem(.separator())
+        let restart = appMenu.addItem(withTitle:"Restart Engine",action:#selector(restartEngineFromMenu),keyEquivalent:"r")
+        restart.keyEquivalentModifierMask = [.command, .option]
+        restart.target = self
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle:"Hide Arcana",action:#selector(NSApplication.hide(_:)),keyEquivalent:"h")
         appMenu.addItem(withTitle:"Quit Arcana",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         let edit = NSMenuItem(); menu.addItem(edit); edit.submenu = NSMenu(title:"Edit")
         for (title,action,key) in [("Undo",Selector(("undo:")),"z"),("Cut",#selector(NSText.cut(_:)),"x"),("Copy",#selector(NSText.copy(_:)),"c"),("Paste",#selector(NSText.paste(_:)),"v"),("Select All",#selector(NSText.selectAll(_:)),"a")] { edit.submenu?.addItem(withTitle:title,action:action,keyEquivalent:key) }
-        let view = NSMenuItem();menu.addItem(view);view.submenu = NSMenu(title:"View")
-        let show = view.submenu!.addItem(withTitle:"Show Arcana",action:#selector(showWindow),keyEquivalent:"0");show.target = self
-        let compact = view.submenu!.addItem(withTitle:"Float Above Windows",action:#selector(toggleFloat),keyEquivalent:"f"); compact.target=self;compact.keyEquivalentModifierMask = [.command,.shift]
-        let mini = view.submenu!.addItem(withTitle:"Toggle Compact Companion",action:#selector(toggleCompact),keyEquivalent:"m")
+        let view = NSMenuItem();menu.addItem(view)
+        let viewMenu = NSMenu(title:"View"); view.submenu = viewMenu
+        let show = viewMenu.addItem(withTitle:"Show Arcana",action:#selector(showWindow),keyEquivalent:"0");show.target = self
+        let compact = viewMenu.addItem(withTitle:"Float Above Windows",action:#selector(toggleFloat),keyEquivalent:"f"); compact.target=self;compact.keyEquivalentModifierMask = [.command,.shift]
+        let mini = viewMenu.addItem(withTitle:"Toggle Compact Companion",action:#selector(toggleCompact),keyEquivalent:"m")
         mini.target=self; mini.keyEquivalentModifierMask=[.command,.shift]
+        viewMenu.addItem(.separator())
+        let restartView = viewMenu.addItem(withTitle:"Restart Engine",action:#selector(restartEngineFromMenu),keyEquivalent:"")
+        restartView.target = self
         NSApp.mainMenu = menu
     }
     @objc func about() {
@@ -88,12 +118,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
     @objc func showWindow() {
         panelDismissed = false
+        guard let window else { return }
         if compactMode { window.orderFrontRegardless(); followArena(force:true) }
         else { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true) }
     }
     @objc func toggleCompact() { setCompact(!compactMode) }
     func setCompact(_ compact: Bool) {
         guard compact != compactMode else { return }
+        guard let web, let mainWindow else { return }
         compactMode = compact
         UserDefaults.standard.set(compact,forKey:"CompactMode")
         panelDismissed = false
@@ -112,37 +144,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 panel.delegate=self
                 companion=panel
             }
+            guard let panel = companion else { compactMode = false; return }
             web.removeFromSuperview()
             mainWindow.orderOut(nil)
-            window=companion!
-            window.contentView=web
-            window.level = .floating
-            window.orderFrontRegardless()
+            window=panel
+            panel.contentView=web
+            panel.level = .floating
+            panel.orderFrontRegardless()
             followArena(force:true)
         } else {
             web.removeFromSuperview()
             companion?.orderOut(nil)
             window=mainWindow
-            window.contentView=web
-            window.makeKeyAndOrderFront(nil)
+            mainWindow.contentView=web
+            mainWindow.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps:true)
         }
-        deliver("{\"event\":\"compact\",\"enabled\":\(compactMode)}")
+        deliverEvent(["event":"compact","enabled":compactMode])
         sendFollowStatus(lastFollowing)
     }
     @objc func toggleFloat() {
+        guard let window else { return }
         window.level = window.level == .floating ? .normal : .floating
         if window.level == .normal && followsArena { setFollowing(false) }
     }
     func setFollowing(_ value:Bool) {
         followsArena=value
         UserDefaults.standard.set(value,forKey:"FollowArena")
-        if value { panelDismissed=false; window.level = .floating; followArena(force:true) }
+        if value { panelDismissed=false; window?.level = .floating; followArena(force:true) }
         sendFollowStatus(value && lastFollowing)
     }
     func sendFollowStatus(_ following:Bool) {
         lastFollowing=following
-        deliver("{\"event\":\"following\",\"enabled\":\(followsArena),\"attached\":\(following),\"floating\":\(window.level == .floating)}")
+        deliverEvent(["event":"following","enabled":followsArena,"attached":following,"floating": window?.level == .floating])
     }
     func installArenaFollowing() {
         let center=NSWorkspace.shared.notificationCenter
@@ -208,13 +242,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow();return true }
     func applicationWillTerminate(_ notification: Notification) {
         shuttingDown = true
+        pendingEngineRestart?.cancel()
+        pendingEngineRestart = nil
         followTimer?.invalidate()
         workspaceObservers.forEach {NSWorkspace.shared.notificationCenter.removeObserver($0)}
-        try? input?.fileHandleForWriting.close()
-        if let engine=engine, engine.isRunning { engine.terminate() }
+        stopEngineProcess()
     }
     func startEngine() {
-        let process=Process(), stdinPipe=Pipe(), stdoutPipe=Pipe()
+        pendingEngineRestart?.cancel()
+        pendingEngineRestart = nil
+        engineGeneration += 1
+        let generation = engineGeneration
+        stopEngineProcess()
+        guard let resources else {
+            notifyEngine(state:"exhausted", error:"Arcana could not find its application resources. Reinstall the complete app.")
+            return
+        }
+        let process=Process(), stdinPipe=Pipe(), stdoutPipe=Pipe(), stderrPipe=Pipe()
         #if arch(arm64)
         let arch="arm64"
         #else
@@ -227,29 +271,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         for key in Array(env.keys) where key.hasPrefix("PYTHON") || key.hasPrefix("MTGA_") { env.removeValue(forKey:key) }
         env["PYTHONUNBUFFERED"]="1"
         process.environment=env
-        process.standardInput=stdinPipe;process.standardOutput=stdoutPipe;process.standardError=FileHandle.nullDevice
-        engine=process;input=stdinPipe;output=stdoutPipe
+        process.standardInput=stdinPipe;process.standardOutput=stdoutPipe;process.standardError=stderrPipe
+        engine=process;input=stdinPipe;output=stdoutPipe;self.stderrPipe=stderrPipe
+        io.sync { buffer.removeAll(); stderrBuffer.reset() }
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data=handle.availableData
             guard !data.isEmpty else { handle.readabilityHandler=nil;return }
             self?.io.async { [weak self] in
-                guard let self=self else{return};self.buffer.append(data)
+                guard let self=self, generation == self.engineGeneration else{return};self.buffer.append(data)
                 while let end=self.buffer.firstIndex(of:10) {
                     let line=Data(self.buffer[..<end]);self.buffer.removeSubrange(...end)
                     if let text=String(data:line,encoding:.utf8) { DispatchQueue.main.async { self.deliver(text) } }
                 }
             }
         }
+        captureStderr(stderrPipe.fileHandleForReading, generation: generation)
         process.terminationHandler = { [weak self] _ in DispatchQueue.main.async {
-            guard let self=self, !self.shuttingDown else{return}
-            self.deliver("{\"event\":\"engineError\",\"error\":\"The companion engine stopped. Quit and reopen Arcana to reconnect.\"}")
+            guard let self=self, !self.shuttingDown, generation == self.engineGeneration else{return}
+            self.handleUnexpectedEngineExit()
         }}
-        do { try process.run() } catch { deliver("{\"event\":\"engineError\",\"error\":\"Arcana could not start its bundled engine. Reinstall the complete app.\"}") }
+        do {
+            try process.run()
+            restartPolicy.markStarted()
+            if engineRecovered {
+                notifyEngine(state:"running", error:nil, recovered:true)
+                engineRecovered = false
+            }
+        } catch {
+            handleEngineStartFailure("Arcana could not start its bundled engine. Reinstall the complete app.")
+        }
+    }
+    func captureStderr(_ handle: FileHandle, generation: Int) {
+        stderrQueue.async { [weak self] in
+            while true {
+                let data = handle.availableData
+                if data.isEmpty { break }
+                self?.io.async { [weak self] in
+                    guard let self, generation == self.engineGeneration else { return }
+                    self.stderrBuffer.append(data)
+                }
+            }
+        }
+    }
+    func handleEngineStartFailure(_ message: String) {
+        handleUnexpectedEngineExit(fallback: message)
+    }
+    func handleUnexpectedEngineExit(fallback: String = "The companion engine stopped.") {
+        let diagnostics = engineDiagnostics()
+        if !diagnostics.isEmpty { NSLog("Arcana engine stderr: %@", diagnostics) }
+        switch restartPolicy.noteUnexpectedExit() {
+        case .restart(let delay):
+            engineRecovered = true
+            notifyEngine(state:"reconnecting", error: engineMessage("\(fallback) Reconnecting…", diagnostics: diagnostics))
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.shuttingDown else { return }
+                self.startEngine()
+            }
+            pendingEngineRestart = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        case .giveUp:
+            engineRecovered = false
+            notifyEngine(state:"exhausted", error: engineMessage("\(fallback) Automatic restart stopped. Use Restart Engine to try again.", diagnostics: diagnostics))
+        }
+    }
+    func engineDiagnostics() -> String {
+        let text = io.sync { stderrBuffer.text }.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        return text.count > 500 ? String(text.suffix(500)) : text
+    }
+    func engineMessage(_ message: String, diagnostics: String) -> String {
+        diagnostics.isEmpty ? message : "\(message) Last engine output: \(diagnostics)"
+    }
+    func notifyEngine(state: String, error: String?, recovered: Bool = false) {
+        var object: [String: Any] = ["event":"engineStatus","state":state,"recovered":recovered]
+        if let error { object["error"] = error }
+        deliverEvent(object)
+    }
+    @objc func restartEngineFromMenu() { restartEngine(manual: true) }
+    func restartEngine(manual: Bool) {
+        guard !shuttingDown else { return }
+        pendingEngineRestart?.cancel()
+        pendingEngineRestart = nil
+        if manual { restartPolicy.reset() }
+        engineRecovered = true
+        notifyEngine(state:"reconnecting", error:"Restarting the companion engine…")
+        startEngine()
+    }
+    func stopEngineProcess() {
+        output?.fileHandleForReading.readabilityHandler = nil
+        try? input?.fileHandleForWriting.close()
+        try? stderrPipe?.fileHandleForReading.close()
+        if let engine, engine.isRunning { engine.terminate() }
+        engine = nil
+        input = nil
+        output = nil
+        stderrPipe = nil
     }
     func deliver(_ json:String) {
-        guard ready else { queued.append(json);return }
+        guard ready, let web else { queued.append(json);return }
         // The argument is serialized JSON, never executable text from a log or question.
         web.evaluateJavaScript("window.receive(\(json))",completionHandler:nil)
+    }
+    func deliverEvent(_ object: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: object),
+              let text = String(data: data, encoding: .utf8) else { return }
+        deliver(text)
     }
     func reply(_ id:Any?,result:Any?=nil,error:String?=nil) {
         var object:[String:Any] = ["id":id ?? NSNull(),"ok":error == nil]
@@ -261,7 +387,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         guard message.frameInfo.isMainFrame,let body=message.body as? [String:Any],let action=body["action"] as? String else{return}
         let id=body["id"]
         if action=="ready" { ready=true;let pending=queued;queued=[];pending.forEach{deliver($0)};return }
+        if action=="restart_engine" { restartEngine(manual:true); reply(id,result:["restarted":true]); return }
         if action=="choose_log" || action=="choose_database" || action=="choose_rules" {
+            guard let window else { reply(id,error:"The Arcana window is unavailable."); return }
             let panel=NSOpenPanel();panel.canChooseDirectories=false;panel.allowsMultipleSelection=false
             panel.message=action=="choose_rules" ? "Choose your downloaded Wizards Comprehensive Rules .txt file. Arcana indexes it locally." : action=="choose_log" ? "Choose Arena’s Player.log. Arcana reads it without changing it." : "Choose Arena’s Raw_CardDatabase_….mtga file."
             panel.beginSheetModal(for:window) { response in
@@ -270,6 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             };return
         }
         if action=="export" {
+            guard let window else { reply(id,error:"The Arcana window is unavailable."); return }
             let panel=NSSavePanel();panel.nameFieldStringValue="Arcana match review.md";panel.allowedContentTypes=[UTType(filenameExtension:"md") ?? .plainText]
             panel.beginSheetModal(for:window) { response in
                 guard response == .OK,let url=panel.url else {self.reply(id,result:["cancelled":true]);return}
@@ -288,7 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
         if action=="follow_arena" {setFollowing(!followsArena);reply(id,result:["enabled":followsArena]);return}
         if action=="compact" {toggleCompact();reply(id,result:["compact":compactMode]);return}
-        if action=="float" {toggleFloat();reply(id,result:["floating":window.level == .floating]);return}
+        if action=="float" {toggleFloat();reply(id,result:["floating":window?.level == .floating]);return}
         if action=="launch_arena" {
             if let app=NSRunningApplication.runningApplications(withBundleIdentifier:"com.wizards.mtga").first {
                 app.activate(options:[.activateAllWindows,.activateIgnoringOtherApps]);reply(id,result:[:]);return
@@ -302,14 +431,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
     func send(_ body:[String:Any]) {
         guard let data=try? JSONSerialization.data(withJSONObject:body) else{return}
-        guard let engine=engine,engine.isRunning else {reply(body["id"],error:"The engine is unavailable. Quit and reopen Arcana.");return}
+        guard let engine=engine,engine.isRunning else {reply(body["id"],error:"The engine is unavailable. Use Restart Engine, or quit and reopen Arcana.");return}
         io.async { [weak self] in
             do { try self?.input?.fileHandleForWriting.write(contentsOf:data+Data([10])) }
             catch { DispatchQueue.main.async {self?.reply(body["id"],error:"Could not reach the companion engine.")} }
         }
     }
     func webView(_ webView:WKWebView,decidePolicyFor navigationAction:WKNavigationAction,decisionHandler:@escaping (WKNavigationActionPolicy)->Void) {
-        guard let url=navigationAction.request.url else{decisionHandler(.cancel);return}
+        guard let url=navigationAction.request.url, let resources else{decisionHandler(.cancel);return}
         decisionHandler(url.isFileURL && url.path.hasPrefix(resources.appendingPathComponent("web").path+"/") ? .allow : .cancel)
     }
 }

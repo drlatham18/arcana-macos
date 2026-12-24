@@ -54,7 +54,7 @@ This Mac edition targets Arena. The original project's Windows-only Magic Online
 
 ## Build from source
 
-`Sources/Arcana.swift` is the native AppKit/WebKit shell. `Resources/engine` contains the offline engine. `Resources/web` contains the local interface. The shell uses private stdin/stdout messages, not a local network server. Remote navigation and web requests in the interface are blocked; explicit external links open in the user's browser.
+`Sources/Arcana.swift` is the native AppKit/WebKit shell. `Sources/EngineLifecycle.swift` holds the bounded engine restart policy and stderr ring buffer. `Resources/engine` contains the offline engine. `Resources/web` contains the local interface. The shell uses private stdin/stdout messages, not a local network server. Remote navigation and web requests in the interface are blocked; explicit external links open in the user's browser. If the bundled engine stops unexpectedly, Arcana retries with backoff and then offers **Restart Engine**.
 
 Clone this repository, then run with Python 3 and Apple's Command Line Tools:
 
@@ -77,6 +77,13 @@ Run the native placement checks with:
 ```sh
 xcrun swiftc Sources/ArenaPlacement.swift tests/ArenaPlacementTests.swift -o /tmp/arcana-placement-tests
 /tmp/arcana-placement-tests
+```
+
+Run the engine restart-policy checks with:
+
+```sh
+xcrun swiftc Sources/EngineLifecycle.swift tests/EngineLifecycleTests.swift -o /tmp/arcana-engine-lifecycle-tests
+/tmp/arcana-engine-lifecycle-tests
 ```
 
 Use the `x86_64` runtime on an Intel Mac. Run `python3 scripts/package.py` to produce sharing archives and a disk image after building.
